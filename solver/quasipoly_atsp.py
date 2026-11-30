@@ -1191,9 +1191,10 @@ class Result:
     overflow: bool = False
     search_nodes: int = 0
     proved: bool = False
-    # 部分证书: 阶梯最后一个**完整跑完**的层给出的下界 Z_AP + b_arc.
-    # 不完整 (撞上限/超时/深度受限) 的层不计入, 所以 lb_cert 永远是可以
-    # 拿出来声明的下界; 一层都没跑完时它就是 Z_AP.
+    # 部分证书: 阶梯里"完整跑完"的层给出的下界 Z_AP + min(b_arc, 本轮末预算).
+    # 不完整 (撞上限/超时/深度受限/最后一层没跑完) 的层不计入; 返回值恒满足
+    # lb_cert <= min(opt, cost): 每轮更新用本轮结束时的预算 (而非本轮开始时的
+    # 旧上界) 截断 b_arc, 且 proved 时收紧到 best_cost. 一层都没跑完时就是 Z_AP.
     lb_cert: Optional[float] = None
     # 阶梯最后一个完整跑完的层用了多少条非基弧 (k), 用于把 lb_cert 换算成
     # "再给多少时间能认证到几比几".
@@ -1267,10 +1268,13 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         print(f"[init] n={n}  Z_AP={Z_AP:.6f}  UB(heur)={hcost:.6f}"
               + (f"  UB(init)={init_cost:.6f}" if init_cost is not None else "")
               + f"  Delta={budget:.4e}")
-    if budget <= 1e-12:
+    if budget <= 0.0:
+        # 只有 UB == Z_AP (精确相等) 时启发式巡回才被证明最优; 任何正的
+        # 预算都必须搜索. 曾用 budget <= 1e-12 的绝对容差: 对 2^-44 缩放
+        # 的实例 gap*2^-44 < 1e-12, 会把非最优巡回 (nodes=0) 标成 proved.
         return Result(best_cost, best_tour, Z_AP, budget, len(extra), 0, 0,
                       heur0, time.time() - t_start, proved=True,
-                      lb_cert=Z_AP, rung_ok=0)
+                      lb_cert=min(Z_AP, best_cost), rung_ok=0)
 
     sys.setrecursionlimit(max(10000, 20 * n + 1000))
 
@@ -1524,7 +1528,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             c = Z_AP
             for a in S_list:
                 c += C[a, base_phi[psi_arr[a]]] - C[a, base_phi[a]]
-            if c < best_found_cost - 1e-12:
+            if c < best_found_cost:
                 succ = [base_phi[psi_arr[i]] if psi_arr[i] >= 0 else base_phi[i]
                         for i in range(n)]
                 # Guard against a malformed successor map: a non-Hamiltonian
@@ -1622,6 +1626,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 深度爬梯子: 先用 <=2 / <=3 个圈的浅层拼装快速挖出好解来压 UB,
         # 收紧后的 best_rc 再让最后一层完整搜索便宜得多.
         improved_this_round = False
+        last_pass_done = False
         # max_cycles must be respected even when it is below 3, and the last
         # pass must be the full-depth one.  depth_limited is reset per pass,
         # hence the final value describes the full-depth pass only.
@@ -1635,13 +1640,15 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             S_list.clear()
             depth_limited[0] = False
             rec(0, 0, 0.0, 0, 0)
-            if best_found_cost < best_cost - 1e-12:
+            if dcap == dcap_passes[-1]:
+                last_pass_done = True          # 完整深度层真的跑完了
+            if best_found_cost < best_cost:
                 best_cost = best_found_cost        # UB 立刻收紧
                 best_tour = best_out
                 budget = best_cost - Z_AP
                 best_rc = budget
                 improved_this_round = True
-                if budget <= 1e-12 or dcap < dcap_passes[-1]:
+                if budget <= 0.0 or dcap < dcap_passes[-1]:
                     break                          # 回外层用更小预算重新开始
         total_nodes += nodes
         if hit_cap:
@@ -1652,15 +1659,24 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             break
 
         # ---- 部分证书 ----
-        # 本层若被完整搜过 (枚举没撞 cycle_cap、拼装没撞 search_cap、最后一次
-        # 是完整深度), 那么任何比 UB 更优的巡回 T 必然满足: 要么用到一条
-        # rc > b_arc 的非基弧, 要么虽只用 rc <= b_arc 的弧但总既约费用 > b_arc.
-        # 两种情况下 cost(T) = Z_AP + (非基弧既约费用之和) > Z_AP + b_arc.
-        # 于是 LB = Z_AP + b_arc 可以声明, 认证比 = UB / LB.
-        # 深度受限的层不算: 那时只搜了 <=2/<=3 个圈的拼装, 不能据此下界.
-        if not depth_limited[0]:
-            if Z_AP + b_arc > lb_cert:
-                lb_cert = Z_AP + b_arc
+        # 只有"最后一层(完整深度)确实跑完、没被深度截断"的轮次才能出声明.
+        # 以本轮**结束时的预算** budget (可能因找到更优巡回而比 b_arc 小) 为准:
+        #   budget <= b_arc: 任何比 UB 更好的巡回, 其全部非基弧 rc <= budget
+        #     <= b_arc 都在图内, 且每个圈 rc <= budget <= b_cyc 都枚举过,
+        #     完整深度拼装覆盖总 rc < budget => 已穷尽, proved.
+        #   否则: 更好的巡回要么用到 rc > b_arc 的弧, 要么总 rc >= budget
+        #     > b_arc; 两种情形 cost > Z_AP + b_arc => LB = Z_AP + b_arc.
+        # 旧实现无条件取 Z_AP + b_arc, 而 b_arc 是按**本轮开始时**的旧 UB
+        # 截断的: 轮内找到更优巡回后 lb_cert 可能反超新 incumbent
+        # (fuzz: lb_cert=33 > proved optimum 30; 审查者反例 lb_cert=12 > UB=10).
+        if last_pass_done and not depth_limited[0]:
+            if budget <= b_arc:
+                proved = True
+                lb_new = budget
+            else:
+                lb_new = b_arc
+            if Z_AP + lb_new > lb_cert:
+                lb_cert = Z_AP + lb_new
                 rung_ok = G_nb
 
         # 这一轮的圈集 (磁盘文件 / RAM 缓冲) 到这里就用完了
@@ -1668,8 +1684,10 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             view.close()
             view = None
 
+        if proved:
+            break
         if improved_this_round:
-            if budget <= 1e-12:
+            if budget <= 0.0:
                 proved = True
                 break
             continue                               # 沿用当前 k_nb 继续爬
@@ -1684,6 +1702,11 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 指数步长; 撞上限时由上面的回退逻辑细化, 从而在易例上轮数尽量少
         k_nb = min(m_nb, 2 * k_nb)
 
+    if proved:
+        lb_cert = best_cost                       # 认证成功 => 下界收紧到最优值
+    else:
+        # 无论哪一轮留下的部分证书, 永不得超过当前 incumbent
+        lb_cert = min(lb_cert, best_cost)
     return Result(cost=best_cost, tour=best_tour, Z_AP=Z_AP, budget=budget,
                   n_tree_arcs=len(extra), n_nonbasic_arcs=G_nb,
                   n_cycles=total_cycles, heuristic_cost=heur0,
