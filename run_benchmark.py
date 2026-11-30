@@ -54,8 +54,14 @@ ATSPLIB_NAMES = None      # filled from instances/ at first use
 
 
 def random_inst(n, seed):
-    """U[0,1] i.i.d. costs, +inf diagonal. Same generator as the paper."""
-    g = np.random.default_rng(seed * 7919 + n)
+    """U[0,1] i.i.d. costs, +inf diagonal. Same generator as the paper.
+
+    The paper's scaling set (Section 6, ``cmp/fit_runtime.py``) uses
+    ``default_rng(1000*n + seed)``; keep that exact convention so the
+    ``random`` group regenerates the matrices behind the published numbers
+    (checked: n=20 seed 1 has Z_AP = 1.4968481881664226).
+    """
+    g = np.random.default_rng(1000 * n + seed)
     D = g.random((n, n))
     np.fill_diagonal(D, np.inf)
     return D
