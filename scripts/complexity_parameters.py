@@ -7,6 +7,8 @@ Reproduces Table 5 of Section 5.10 of the paper.  For each size it prints
                              and the arcs that round admits,
     N                       the cycles enumerated in that round,
     s                       the largest number of non-basic arcs in one cycle,
+    Pi                      the prefixes the traversal visits,
+    s_Pi                    the same maximum taken over those prefixes,
     N_pack                  the packings the assembly visits,
     Pi/sum|C|               visited prefixes over the length of all cycles.
 
@@ -71,6 +73,7 @@ def enumerate_stats(C, budget):
     n_prefix = 0
     sum_len = 0
     s_max = 0
+    sp_max = 0
     blim = budget
     rec_limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(rec_limit, 4 * G_n + 100))
@@ -84,8 +87,9 @@ def enumerate_stats(C, budget):
         Hp = H[p0_row[p0]]
 
         def dfs(node, cost, depth, nb):
-            nonlocal n_cycles, n_prefix, sum_len, s_max
+            nonlocal n_cycles, n_prefix, sum_len, s_max, sp_max
             n_prefix += 1
+            sp_max = max(sp_max, nb)
             closed = p0 in child_set[node]
             for head, aid, c in G.nb_out[node]:
                 if aid > a0 and head == p0 and cost + c <= budget:
@@ -117,7 +121,7 @@ def enumerate_stats(C, budget):
         dfs(q0, c0, 1, 1)
 
     sys.setrecursionlimit(rec_limit)
-    return n_cycles, s_max, n_prefix, sum_len
+    return n_cycles, s_max, n_prefix, sum_len, sp_max
 
 
 def measure(n, seed=1):
@@ -152,10 +156,19 @@ def measure(n, seed=1):
     m = rung["nonbasic_arcs"]
     N_solver = rung["cycles"]
 
-    N, s, prefixes, sum_len = enumerate_stats(C, Delta)
+    N, s, prefixes, sum_len, sp = enumerate_stats(C, Delta)
+    # the solver now reports the same two counts; the rebuilt traversal must
+    # agree with it, which is what makes the two columns trustworthy
+    assert prefixes == rung.get("prefixes"), (prefixes, rung.get("prefixes"))
+    # the compiled kernel reports prefixes only; on the reference path the two
+    # cycle/prefix maxima must agree as well
+    if rung.get("max_nb_prefix") is not None:
+        assert sp == rung.get("max_nb_prefix"), (sp, rung.get("max_nb_prefix"))
+        assert s == rung.get("max_nb_cycle"), (s, rung.get("max_nb_cycle"))
     return dict(n=n, seed=seed, proved=bool(r.proved), cost=float(r.cost),
                 Z_AP=Z, Delta0=float(Delta0), m0=m0, Delta=float(Delta),
                 m=int(m), N=int(N), N_solver=int(N_solver), s=int(s),
+                s_Pi=int(sp),
                 N_pack=int(rung.get("nodes", r.search_nodes)),
                 prefixes=int(prefixes),
                 sum_len=int(sum_len), time_sec=float(r.time_sec),
@@ -172,7 +185,8 @@ def main():
 
     rows = []
     print(f"{'n':>5} {'Delta0':>9} {'|A(D0)|':>8} {'Delta':>9} {'m':>5} "
-          f"{'N':>5} {'s':>3} {'N_pack':>7} {'Pi/sum|C|':>9} {'proved':>6}")
+          f"{'N':>5} {'s':>3} {'Pi':>7} {'s_Pi':>4} {'N_pack':>7} "
+          f"{'Pi/sum|C|':>9} {'proved':>6}")
     for n in args.sizes:
         row = measure(n, args.seed)
         if row is None:
@@ -182,9 +196,12 @@ def main():
             print(f"{n:5d}   MISMATCH: rebuilt {row['N']} cycles, "
                   f"solver reported {row['N_solver']}")
         ratio = row["prefixes"] / max(row["sum_len"], 1)
+        bound = n * (row["m"] + 1) ** row["s_Pi"]
+        flag = "" if row["prefixes"] <= bound else "  *** BOUND VIOLATED ***"
         print(f"{n:5d} {row['Delta0']:9.2e} {row['m0']:8d} {row['Delta']:9.2e} "
-              f"{row['m']:5d} {row['N']:5d} {row['s']:3d} {row['N_pack']:7d} "
-              f"{ratio:9.2f} {str(row['proved']):>6}")
+              f"{row['m']:5d} {row['N']:5d} {row['s']:3d} {row['prefixes']:7d} "
+              f"{row['s_Pi']:4d} {row['N_pack']:7d} "
+              f"{ratio:9.2f} {str(row['proved']):>6}{flag}")
         rows.append(row)
 
     if args.json:

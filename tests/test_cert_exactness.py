@@ -165,6 +165,30 @@ def main():
     print("C_ULP6: proved=%s cost=%r nodes=%d lb_cert=%r"
           % (r.proved, r.cost, r.search_nodes, r.lb_cert))
 
+    # 6) the input contract: costs binary64 cannot represent are refused
+    #    (4085/4096 + j*2^-56: the j-dependence is two orders of magnitude
+    #    below the ulp of the base, so a solver that rounds silently would
+    #    certify one matrix while the caller has another in hand)
+    bad = np.empty((5, 5), dtype=object)
+    for i in range(5):
+        for j in range(5):
+            bad[i, j] = (Fraction(10 ** 9) if i == j else
+                         Fraction(4085, 4096) + Fraction(j, 2 ** 56))
+    try:
+        qa.solve(bad)
+    except ValueError as exc:
+        assert "binary64" in str(exc), "unexpected refusal: %r" % (exc,)
+        print("unrepresentable input refused: %s" % str(exc)[:70])
+    else:
+        raise AssertionError("unrepresentable costs must be refused, "
+                             "not rounded")
+
+    # dyadic costs are representable and must stay accepted
+    ok = np.array([[Fraction(1, 2) if i != j else Fraction(10 ** 9)
+                    for j in range(5)] for i in range(5)], dtype=object)
+    assert qa.solve(ok).proved, "dyadic input must still be solved"
+    print("dyadic input accepted")
+
     print("all certificate-exactness invariants hold")
 
 

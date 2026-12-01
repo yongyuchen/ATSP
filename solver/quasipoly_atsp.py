@@ -459,7 +459,8 @@ def _return_bound(G: Contracted) -> Tuple[np.ndarray, Dict[int, int]]:
 def enumerate_valid_cycles(G: Contracted, budget: float,
                            cap: int = 400_000,
                            deadline: Optional[float] = None,
-                           use_bound: bool = True
+                           use_bound: bool = True,
+                           stats: Optional[dict] = None
                            ) -> Tuple[List[Tuple[Tuple[int, int], ...]],
                                       List[float], bool]:
     """枚举所有 (弧号最小非基弧 = a0 的) 有向简单圈, 总既约费用 <= budget.
@@ -481,6 +482,7 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
     visited = np.zeros(n, dtype=bool)
     path: List[Tuple[int, int]] = []
     work = [0]
+    nbmax = [0, 0]        # [前缀上最多用了几条非基弧, 输出圈上最多用了几条]
 
     for a0, (p0, q0, c0) in enumerate(G.nb_list):
         if c0 > budget:
@@ -494,10 +496,12 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
         Hp = H[p0_row[p0]] if use_bound else None
         blim = budget + 1e-12
 
-        # ---- DFS: 当前停在 v, 已花 cost, 已用节点 visited ----
-        def dfs(v: int, cost: float) -> bool:      # True = 请终止 (达到上限)
+        # ---- DFS: 当前停在 v, 已花 cost, 已用节点 visited, 已走 nb 条非基弧 ----
+        def dfs(v: int, cost: float, nb: int) -> bool:   # True = 请终止 (达到上限)
             nonlocal overflow
             work[0] += 1
+            if nb > nbmax[0]:
+                nbmax[0] = nb
             if deadline is not None and (work[0] & 8191) == 0 \
                     and time.time() > deadline:
                 overflow = True                   # 超时 => 结果不完整
@@ -509,6 +513,8 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
                     return True
                 cycles.append(tuple(path) + ((v, p0),))
                 costs.append(cost)
+                if nb > nbmax[1]:
+                    nbmax[1] = nb
             for head, aid, c in nb_out[v]:
                 if aid > a0 and head == p0 and cost + c <= budget:
                     if len(cycles) >= cap:
@@ -516,6 +522,8 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
                         return True
                     cycles.append(tuple(path) + ((v, p0),))
                     costs.append(cost + c)
+                    if nb + 1 > nbmax[1]:
+                        nbmax[1] = nb + 1
 
             # 精确剪枝: 剩下怎么走都回不到 p0 (或回去了也超预算)
             if use_bound and cost + Hp[v] > blim:
@@ -529,7 +537,7 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
                     continue
                 visited[w] = True
                 path.append((v, w))
-                if dfs(w, cost):
+                if dfs(w, cost, nb):
                     return True
                 path.pop()
                 visited[w] = False
@@ -545,14 +553,19 @@ def enumerate_valid_cycles(G: Contracted, budget: float,
                     continue
                 visited[head] = True
                 path.append((v, head))
-                if dfs(head, nc):
+                if dfs(head, nc, nb + 1):
                     return True
                 path.pop()
                 visited[head] = False
             return False
 
-        if dfs(q0, c0):
+        if dfs(q0, c0, 1):
             break
+
+    if stats is not None:
+        stats["prefixes"] = work[0]
+        stats["max_nb_prefix"] = nbmax[0]
+        stats["max_nb_cycle"] = nbmax[1]
 
     return cycles, costs, overflow
 
@@ -1258,6 +1271,36 @@ class Result:
     rungs: List[dict] = field(default_factory=list)
 
 
+def _as_binary64(C) -> np.ndarray:
+    """把输入费用表钉成 binary64, 并拒绝无法精确表示的项.
+
+    证书是对**给定的 binary64 矩阵**签发的: 浮点那半边 (Hungarian 势、
+    既约费用、枚举剪枝) 只看得到 binary64 值, 精确那半边 (Fraction 求和、
+    下界与成本的取整) 看得到原值. 如果调用方给的数 binary64 表示不了
+    (例如 4085/4096 + k*2^-56, 其差远小于该量级的 ulp), 两边就不是同一个
+    问题: 精确层会给出原矩阵的成本, 而巡回是按舍入后的矩阵选出来的 ——
+    外部审查正是用这类输入构造出"proved 但非最优". 与其静默舍入, 不如拒绝.
+    """
+    arr = np.asarray(C)
+    if arr.dtype.kind == "f" and arr.dtype.itemsize >= 8:
+        return np.ascontiguousarray(arr, dtype=float)
+    if arr.dtype.kind in "iub":
+        out = arr.astype(float)
+        if not np.array_equal(out, arr):
+            raise ValueError("integer cost exceeds the binary64 integer range")
+        return np.ascontiguousarray(out)
+    out = np.empty(arr.shape, dtype=float)
+    for idx, x in np.ndenumerate(arr):
+        f = float(x)
+        if f != x:
+            raise ValueError(
+                f"cost at {idx} = {x!r} is not exactly representable in "
+                "binary64; the certificate is issued for binary64 costs, so "
+                "rounding it silently would certify a different matrix")
+        out[idx] = f
+    return np.ascontiguousarray(out)
+
+
 def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
           search_cap: int = 2_000_000, time_limit: Optional[float] = None,
           max_cycles: int = 12, verbose: bool = False,
@@ -1269,7 +1312,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     只会让阶梯更短, 不会漏解. 但注意: 外部上界不是本框架产出的, 因此它只
     收紧待证区间, 不产生证书.
     """
-    C = np.ascontiguousarray(np.asarray(C, dtype=float))
+    C = _as_binary64(C)
     n = C.shape[0]
     t_start = time.time()
     deadline = t_start + time_limit if time_limit is not None else None
@@ -1307,11 +1350,14 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # lb_cert 压低不超过 1 ulp.
     Z_AP_exact = _frac_sum(C[np.arange(n), phi])
     Z_lb = min(_frac_sum(u) + _frac_sum(v), Z_AP_exact)
-    # rc 的每项计算误差 ~ 2eps*scale, 判据要留出余量才能保证不漏弧.
-    # 1e-9 的绝对项是历史口径 (小实例上它覆盖得远远够); 相对项保证
-    # 值域很大的实例 (C ~ 1e6) 上余量跟得上.
+    # rc 的每项计算误差 <= 2*eps*scale, 判据要留出余量才能保证不漏弧.
+    # 1e-9 的绝对项覆盖小实例; 相对项必须随 n 长: 一条路径累加 n 个
+    # 各有 ~eps*scale 误差的项, 总误差 <= 2n*eps*scale, 取 8 倍余量.
+    # (旧口径 1e-12*scale 在 n=800, scale=1 时只剩 5e-13, 小于 n*eps,
+    #  到 n=5000 会真正切掉可达的弧 —— 这正是外部审查第 B 条指的方向.)
     _cscale = float(np.max(np.abs(C[np.isfinite(C)]))) if np.isfinite(C).any() else 1.0
-    rc_tol = max(1e-9, 1e-12 * _cscale)
+    _eps = float(np.finfo(float).eps)
+    rc_tol = max(1e-9, 8.0 * n * _eps * _cscale)
     invphi = np.empty(n, dtype=np.int64)
     invphi[phi] = np.arange(n)
     extra, tree_max_rc = build_basis_tree(rc, phi)
@@ -1402,6 +1448,10 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 审计 audit_certificate.py 在 metric-ish 实例上抓到 2880 例中 10 例
         # 因此误报 proved=True (返回的 tour 比暴力最优贵 0.4%~2%).
         b_cyc = budget if finished else b_arc
+        # 枚举用的圈费用上限再加一个 rc_tol: 圈费用是 n 项浮点和, 每项误差
+        # <= eps*scale, 硬比较 budget 会在边界上切掉真实总费用 <= budget 的圈.
+        # 这一项只放宽枚举 (多出几个圈), 不影响 b_cyc 的记录口径与证书判据.
+        b_enum = b_cyc + 8.0 * n * _eps * _cscale
         # ---- 步骤 3: 收缩图 (只保留 rc <= b_arc 的非基弧) ----
         G = build_contracted(n, extra, invphi, rc, phi, b_arc, tol=rc_tol)
         G_nb = len(G.nb_list)
@@ -1423,6 +1473,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         cycles = None
         view = None
         store_ovf = False
+        _stats: dict = {}
         _cy = cy_backend()
         _use_store = (_cy is not False
                       and os.environ.get("QA_CY_STORE", "0") not in ("0", ""))
@@ -1430,7 +1481,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             try:
                 _cb, _ = _cy
                 view = build_store_view(
-                    _cb, G, b_cyc, cycle_cap, deadline,
+                    _cb, G, b_enum, cycle_cap, deadline,
                     fcid, nfc, H=_return_bound(G), verbose=verbose)
             except Exception as _e:
                 if verbose:
@@ -1459,18 +1510,19 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                 try:
                     _cb, _ = _cy
                     _pairs, _indptr, _costs, ovf, _work = _cb.enumerate_cycles_cy(
-                        G, b_cyc, cap=cycle_cap, deadline=deadline,
+                        G, b_enum, cap=cycle_cap, deadline=deadline,
                         use_bound=True, H=_return_bound(G))
                     flat = (_pairs, _indptr)
                     cycles = None
                     costs = _costs.tolist()
+                    _stats["prefixes"] = int(_work)
                 except Exception:
                     flat = None
             # store_ovf 时 flat 仍是 None, 但绝不能掉进纯 Python 的
             # enumerate_valid_cycles: 那个 DFS 在百万圈级就是 MemoryError.
             if flat is None and not store_ovf:
                 cycles, costs, ovf = enumerate_valid_cycles(
-                    G, b_cyc, cap=cycle_cap, deadline=deadline)
+                    G, b_enum, cap=cycle_cap, deadline=deadline, stats=_stats)
             n_this = (len(flat[1]) - 1) if flat is not None else len(cycles)
             total_cycles += n_this
             if verbose:
@@ -1484,6 +1536,10 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 免得复现脚本自己重建图 (那样会与求解器真实枚举出的对象集有出入).
         last_rung = dict(nonbasic_arcs=int(G_nb), cycles=int(n_this),
                          b_arc=float(b_arc), b_cyc=float(b_cyc),
+                         prefixes=int(_stats.get("prefixes", 0)),
+                         # 参考实现报这两个数; 编译内核只报 prefixes, 于是为 None
+                         max_nb_prefix=_stats.get("max_nb_prefix"),
+                         max_nb_cycle=_stats.get("max_nb_cycle"),
                          complete=bool(finished), capped=bool(ovf))
         rungs.append(last_rung)
         if ovf:
