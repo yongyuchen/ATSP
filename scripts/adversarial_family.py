@@ -79,8 +79,8 @@ def main():
     print("\nn^2-3n+1 counts the non-basic arcs, i.e. the n^2-2n non-matching "
           "arcs minus the\nn-1 tree arcs; the two columns agreeing means the "
           "reduced-cost test retains every\nnon-matching arc, tree arcs "
-          "included, and the enumeration faces the complete digraph\non the n/2 "
-          "assignment pairs.")
+          "included, and the enumeration faces a digraph on the n matching arcs "
+          "whose only\nmissing arcs join the two arcs of the same pair.")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ Run:
 import itertools
 import os
 import sys
+from fractions import Fraction
 
 import numpy as np
 
@@ -64,28 +65,56 @@ C_S1 = np.array([
 ], dtype=float)
 
 
+# n = 6, costs (2**52 + d_ij) * 2**-53 with thirty distinct d, so every tour
+# costs about 3 and the spacing there is 4*2**-53.  Tours that differ by one or
+# two units of 2**-53 therefore collapse onto the same float: the old code
+# returned cost 3.0000000000000107 with proved=True and search_nodes=0, while
+# the exact cost of the returned tour exceeded the exact optimum by 2**-53.
+D_ULP6 = np.array([
+    [0, 8, 5, 59, 12, 39],
+    [17, 0, 56, 21, 54, 16],
+    [52, 14, 0, 53, 15, 27],
+    [31, 2, 4, 0, 36, 37],
+    [40, 57, 19, 49, 0, 38],
+    [44, 48, 20, 22, 0, 0],
+])
+
+
+def ulp_matrix(d):
+    n = d.shape[0]
+    C = np.full((n, n), np.inf)
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                C[i, j] = float(Fraction(2 ** 52 + int(d[i, j]), 2 ** 53))
+    return C
+
+
 def brute_opt(C):
+    """Exact optimum as a Fraction: float sums cannot separate ulp-level gaps."""
     n = C.shape[0]
-    best = np.inf
+    best = None
     for p in itertools.permutations(range(1, n)):
         t = (0,) + p
-        c = sum(C[t[k], t[(k + 1) % n]] for k in range(n))
-        if c < best:
+        c = qa._tour_cost_exact(C, t)
+        if best is None or c < best:
             best = c
-    return float(best)
+    return best
 
 
 def check_contract(C, kws, tag):
     opt = brute_opt(C)
     r = qa.solve(C, **kws)
+    tc = qa._tour_cost_exact(C, r.tour)
     if r.proved:
-        assert r.cost == opt, \
-            "%s: proved=True but cost %r != optimum %r" % (tag, r.cost, opt)
+        assert tc == opt, \
+            "%s: proved=True but exact cost %r != optimum %r" % (
+                tag, float(tc), float(opt))
     if r.lb_cert is not None:
-        assert r.lb_cert <= opt, \
-            "%s: lb_cert %r above optimum %r" % (tag, r.lb_cert, opt)
-        assert r.lb_cert <= r.cost, \
-            "%s: lb_cert %r above incumbent %r" % (tag, r.lb_cert, r.cost)
+        assert Fraction(r.lb_cert) <= opt, \
+            "%s: lb_cert %r above optimum %r" % (tag, r.lb_cert, float(opt))
+        assert Fraction(r.lb_cert) <= tc, \
+            "%s: lb_cert %r above incumbent %r" % (tag, r.lb_cert, float(tc))
     assert abs(qa.tour_cost(C, r.tour) - r.cost) < 1e-9, \
         "%s: reported cost disagrees with returned tour" % tag
     return r
@@ -126,6 +155,15 @@ def main():
         check_contract(C, dict(), "fuzz default seed=%d" % seed)
         check_contract(C, dict(search_cap=2), "fuzz cap seed=%d" % seed)
     print("30-seed fuzz: contract holds on all 60 runs")
+
+    # 5) ulp witness: exact costs differ, float sums coincide
+    C = ulp_matrix(D_ULP6)
+    r = check_contract(C, dict(), "C_ULP6")
+    assert r.proved, "ulp witness must still be certified"
+    assert r.search_nodes > 0, \
+        "ulp witness must not be certified without searching (got nodes=0)"
+    print("C_ULP6: proved=%s cost=%r nodes=%d lb_cert=%r"
+          % (r.proved, r.cost, r.search_nodes, r.lb_cert))
 
     print("all certificate-exactness invariants hold")
 

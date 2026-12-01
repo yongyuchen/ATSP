@@ -109,12 +109,14 @@ from __future__ import annotations
 
 import bisect
 import itertools
+import math
 import os
 import shutil
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -874,6 +876,53 @@ def tour_cost(C: np.ndarray, tour: Sequence[int]) -> float:
     return float(C[arr, np.roll(arr, -1)].sum())
 
 
+# ══════════════════════════════════════════════════════════════════
+# 3b. 精确算术层: 证书判定专用
+#
+# 搜索路径必须走浮点 (O(n^2) 次比较, Fraction 撑不住), 但"巡回成本是否
+# 等于下界"这类**签发证书**的判定不能: float64 的求和是舍入的, 两条真实
+# 成本相差 1 ulp 的巡回会被算成同一个数, 于是程序会把次优巡回标成 proved
+# (2026-12-01 外部审查的六城反例: 真最优 3+56u, 返回 3+60u, 0 节点 proved)。
+#
+# 输入矩阵的每个 float 都是精确的有理数, 于是这些判定可以在 Fraction 上
+# 精确完成. 只在 O(1) 个判定点调用, 每次 O(n) 次加法.
+# ══════════════════════════════════════════════════════════════════
+
+def _frac_sum(values) -> Fraction:
+    """Exact sum of an iterable of floats (ignoring non-finite entries)."""
+    s = Fraction(0)
+    for v in values:
+        f = float(v)
+        if math.isfinite(f):
+            s += Fraction(f)
+    return s
+
+
+def _tour_cost_exact(C: np.ndarray, tour: Sequence[int]) -> Fraction:
+    """Exact cost of a Hamiltonian cycle, as a rational number."""
+    n = len(tour)
+    s = Fraction(0)
+    for k in range(n):
+        s += Fraction(float(C[tour[k], tour[(k + 1) % n]]))
+    return s
+
+
+def _floor_float(x: Fraction) -> float:
+    """Largest float <= x (a certified lower bound must never be rounded up)."""
+    f = float(x)
+    if Fraction(f) > x:
+        f = math.nextafter(f, -math.inf)
+    return f
+
+
+def _ceil_float(x: Fraction) -> float:
+    """Smallest float >= x (a pruning budget must never be rounded down)."""
+    f = float(x)
+    if Fraction(f) < x:
+        f = math.nextafter(f, math.inf)
+    return f
+
+
 def phi_cycle_labels(phi: Sequence[int], n: int
                      ) -> Tuple[List[int], List[int], int]:
     """把 phi 分解成子圈, 返回 (fcid, fpos, nfc).
@@ -1226,16 +1275,16 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     deadline = t_start + time_limit if time_limit is not None else None
 
     if n <= 4:                                        # 兜底: 暴力
-        best_c, best_t = _brute_force(C)
+        _, best_t = _brute_force(C)
         # Even on this fallback the certificate fields must be well-formed:
         # Z_AP is the assignment lower bound and, since brute force here is
         # exhaustive, the optimum itself is a valid (tight) lower bound.
         phi0, _, _ = hungarian_with_duals(C)
         z_ap = float(C[np.arange(n), phi0].sum())
-        best_c = float(best_c)
+        best_c = float(_tour_cost_exact(C, best_t))
         return Result(best_c, best_t, z_ap, best_c - z_ap, 0, 0, 0, best_c,
                       time.time() - t_start, proved=True,
-                      lb_cert=best_c, rung_ok=0)
+                      lb_cert=_floor_float(_tour_cost_exact(C, best_t)), rung_ok=0)
 
     # ---- 步骤 1,2: AP + 对偶 + 最优基树 ----
     # 只跑一次 Hungarian: 势 (u_h, v_h) 直接交给 optimal_duals, 否则它内部会
@@ -1248,6 +1297,21 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     Z_AP = float(C[np.arange(n), phi].sum())
     if abs(Z_AP - (u.sum() + v.sum())) > 1e-7 * max(1.0, Z_AP):
         raise RuntimeError("dual objective != primal objective")
+    # ---- 精确下界 ----
+    # 证书算术只能建立在精确值上: sum(u)+sum(v) 与 sum(C[i, phi(i)]) 在
+    # 浮点下都可能偏差 1 ulp, 而六城反例正是被这 1 ulp 击穿的. 这里同时
+    # 取两者的精确值, 并用较小者作为一切预算与下界的基础 (对偶势在浮点上
+    # 可能不可行, 于是 sum(u)+sum(v) 略高于 Z_AP; 用较高值会让预算偏小,
+    # 从而漏掉改进巡回). 由于 cost(T) = sum(u)+sum(v)+sum(rc(T)) >=
+    # Z_lb + sum(rc(T)), 取 Z_lb = min(...) 不破坏任何证书恒等式, 只把
+    # lb_cert 压低不超过 1 ulp.
+    Z_AP_exact = _frac_sum(C[np.arange(n), phi])
+    Z_lb = min(_frac_sum(u) + _frac_sum(v), Z_AP_exact)
+    # rc 的每项计算误差 ~ 2eps*scale, 判据要留出余量才能保证不漏弧.
+    # 1e-9 的绝对项是历史口径 (小实例上它覆盖得远远够); 相对项保证
+    # 值域很大的实例 (C ~ 1e6) 上余量跟得上.
+    _cscale = float(np.max(np.abs(C[np.isfinite(C)]))) if np.isfinite(C).any() else 1.0
+    rc_tol = max(1e-9, 1e-12 * _cscale)
     invphi = np.empty(n, dtype=np.int64)
     invphi[phi] = np.arange(n)
     extra, tree_max_rc = build_basis_tree(rc, phi)
@@ -1262,27 +1326,33 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         cand, ccost = or_opt(C, heur, deadline=deadline)
         if ccost < hcost:
             heur, hcost = cand, ccost
-    best_cost = hcost
+    best_exact = _tour_cost_exact(C, heur)      # 精确的 UB
+    best_cost = float(best_exact)
     best_tour = list(heur)
-    heur0 = hcost
+    heur0 = best_cost
     init_cost = None
     if init_tour is not None:
         init_cost = float(tour_cost(C, init_tour))
-        if init_cost < best_cost:
-            best_cost = init_cost
+        init_exact = _tour_cost_exact(C, init_tour)
+        if init_exact < best_exact:
+            best_exact = init_exact
+            best_cost = float(init_exact)
             best_tour = list(init_tour)
-    budget = best_cost - Z_AP
+    delta_exact = best_exact - Z_lb
+    # 预算向上取整, 保证 b >= 真实 Delta: 向下舍入会让枚举少放一条弧.
+    budget = _ceil_float(delta_exact) if delta_exact > 0 else 0.0
     if verbose:
         print(f"[init] n={n}  Z_AP={Z_AP:.6f}  UB(heur)={hcost:.6f}"
               + (f"  UB(init)={init_cost:.6f}" if init_cost is not None else "")
               + f"  Delta={budget:.4e}")
-    if budget <= 0.0:
-        # 只有 UB == Z_AP (精确相等) 时启发式巡回才被证明最优; 任何正的
-        # 预算都必须搜索. 曾用 budget <= 1e-12 的绝对容差: 对 2^-44 缩放
-        # 的实例 gap*2^-44 < 1e-12, 会把非最优巡回 (nodes=0) 标成 proved.
+    if delta_exact <= 0:
+        # 精确比较: 只有 UB == Z_lb (精确相等) 时启发式巡回才被证明最优.
+        # 曾用 budget <= 1e-12 的绝对容差, 对 2^-44 缩放的实例会把非最优
+        # 巡回 (nodes=0) 标成 proved; 又曾用浮点求和比较, 六城反例里
+        # 3+60u 与 3+56u 的浮点值相同, 同样假 proved.
         return Result(best_cost, best_tour, Z_AP, budget, len(extra), 0, 0,
                       heur0, time.time() - t_start, proved=True,
-                      lb_cert=min(Z_AP, best_cost), rung_ok=0)
+                      lb_cert=_floor_float(best_exact), rung_ok=0)
 
     sys.setrecursionlimit(max(10000, 20 * n + 1000))
 
@@ -1306,7 +1376,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     if m_nb == 0:                                     # 无非基弧可用 => UB 已最优
         return Result(best_cost, best_tour, Z_AP, budget, len(extra), 0, 0,
                       heur0, time.time() - t_start, proved=True,
-                      lb_cert=Z_AP, rung_ok=0)
+                      lb_cert=_floor_float(best_exact), rung_ok=0)
 
     total_nodes = 0
     total_cycles = 0
@@ -1314,7 +1384,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     rungs: List[dict] = []
     proved = False
     overflow = False
-    lb_cert = Z_AP                       # 已完整跑完的层给出的最好下界
+    lb_cert = _floor_float(Z_lb)         # 已完整跑完的层给出的最好下界
     rung_ok = 0                          # 该层用的非基弧条数
     k_nb = min(64, m_nb)
     k_last_ok = 0                                 # 上一次没撞上限的非基弧条数
@@ -1323,7 +1393,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         b_arc = float(nb_all[k_nb - 1]) if k_nb <= m_nb else float("inf")
         # 弧集完整 <=> 放完了全部非基弧, 或者第 k_nb 条既约费用已超过预算
         # (此后 rc > Delta 的弧不可能出现在改进解里, 因为 rc >= 0).
-        finished = (k_nb >= m_nb) or (b_arc >= budget - 1e-18)
+        finished = (k_nb >= m_nb) or (b_arc >= budget)
         b_arc = min(b_arc, budget)
         # 圈的"总既约费用"上限必须始终用 budget, 不能用弧阈值 b_arc 代替:
         # 当 budget 大于全部非基弧的既约费用时 (结构化/近对称实例上 AP 界很弱,
@@ -1333,7 +1403,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 因此误报 proved=True (返回的 tour 比暴力最优贵 0.4%~2%).
         b_cyc = budget if finished else b_arc
         # ---- 步骤 3: 收缩图 (只保留 rc <= b_arc 的非基弧) ----
-        G = build_contracted(n, extra, invphi, rc, phi, b_arc)
+        G = build_contracted(n, extra, invphi, rc, phi, b_arc, tol=rc_tol)
         G_nb = len(G.nb_list)
 
         # ---- 步骤 3.5: phi-子圈标号 (拼装剪枝要用; 磁盘路径建库也要) ----
@@ -1500,7 +1570,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         base_phi = [int(x) for x in phi]
         psi_arr = [-1] * n                   # psi(a) = b, -1 表示不动
         S_list: List[int] = []               # 被 psi 移动的城市 (无重复)
-        best_rc = best_cost - Z_AP
+        best_rc = budget + rc_tol     # 放宽一点, 保证浮点等值的拼装不被剪掉
         best_found_cost = best_cost
         best_out = list(best_tour)
         nodes = 0
@@ -1514,7 +1584,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             代价与 n 无关. 费用用 Z_AP 加"被改动的那些弧"的差量精确算出,
             避免逐轮累加造成的浮点漂移.
             """
-            nonlocal best_rc, best_out, best_found_cost
+            nonlocal best_rc, best_out, best_found_cost, best_exact
             m = len(S_list)
             if m == 0:
                 return
@@ -1544,7 +1614,10 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             c = Z_AP
             for a in S_list:
                 c += C[a, base_phi[psi_arr[a]]] - C[a, base_phi[a]]
-            if c < best_found_cost:
+            # `c` 是浮点估计, 只用来筛掉明显不改进的叶子 (放宽一个 rc_tol,
+            # 保证不漏); 真正的接受判定走精确算术. 六城反例里最优巡回与
+            # 当前 UB 的浮点值相同, 严格 `<` 会让它永远进不来.
+            if c <= best_found_cost + rc_tol:
                 succ = [base_phi[psi_arr[i]] if psi_arr[i] >= 0 else base_phi[i]
                         for i in range(n)]
                 # Guard against a malformed successor map: a non-Hamiltonian
@@ -1563,9 +1636,13 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                     y = succ[y]
                 if not closed or len(tour) != n:
                     return
-                best_found_cost = c
-                best_rc = c - Z_AP
-                best_out = tour
+                cand_exact = _tour_cost_exact(C, tour)
+                if cand_exact < best_exact:
+                    best_exact = cand_exact
+                    best_found_cost = c
+                    d = cand_exact - Z_lb
+                    best_rc = (_ceil_float(d) if d > 0 else 0.0) + rc_tol
+                    best_out = tour
 
         # 统一视图的本地绑定: rec() 是热点, 而 RAM 视图的这几个方法只是列表
         # 索引, 所以一次绑定换来"RAM / 磁盘两条路径共用一份搜索代码".
@@ -1643,6 +1720,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 收紧后的 best_rc 再让最后一层完整搜索便宜得多.
         improved_this_round = False
         last_pass_done = False
+        round_start_exact = best_exact        # evaluate() 只改 best_exact
         # max_cycles must be respected even when it is below 3, and the last
         # pass must be the full-depth one.  depth_limited is reset per pass,
         # hence the final value describes the full-depth pass only.
@@ -1658,15 +1736,21 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
             rec(0, 0, 0.0, 0, 0)
             if dcap == dcap_passes[-1]:
                 last_pass_done = True          # 完整深度层真的跑完了
-            if best_found_cost < best_cost:
-                best_cost = best_found_cost        # UB 立刻收紧
-                best_tour = best_out
-                budget = best_cost - Z_AP
-                best_rc = budget
+            if best_exact < round_start_exact:
+                # evaluate() 已用精确算术确认过这一次改进, 这里只做记账.
+                best_cost = float(best_exact)  # UB 立刻收紧
+                best_tour = list(best_out)
+                delta_exact = best_exact - Z_lb
+                budget = _ceil_float(delta_exact) if delta_exact > 0 else 0.0
+                best_rc = budget + rc_tol
                 improved_this_round = True
-                if budget <= 0.0 or dcap < dcap_passes[-1]:
-                    break                          # 回外层用更小预算重新开始
+                if delta_exact <= 0 or dcap < dcap_passes[-1]:
+                    break                      # 回外层用更小预算重新开始
         total_nodes += nodes
+        # 本轮的拼装节点数 (表 5 的 N_pack 列). search_nodes 是全阶梯累计,
+        # 拿它当"出证书那一轮的拼装数"会把前面几轮的开销一起算进去.
+        if rungs:
+            rungs[-1]["nodes"] = int(nodes)
         if hit_cap:
             overflow = True
             if view is not None:
@@ -1686,13 +1770,18 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 截断的: 轮内找到更优巡回后 lb_cert 可能反超新 incumbent
         # (fuzz: lb_cert=33 > proved optimum 30; 审查者反例 lb_cert=12 > UB=10).
         if last_pass_done and not depth_limited[0]:
-            if budget <= b_arc:
+            # 判定用精确 Delta 与浮点阈值 b_arc 比较: b_arc 是"第 k 条非基弧
+            # 的既约费用", 枚举判据是 rc <= b_arc + rc_tol, 而 rc_tol 已覆盖
+            # rc 的计算误差, 故 delta_exact <= b_arc 时全部候选弧都在图内.
+            b_arc_f = Fraction(b_arc)
+            if delta_exact <= b_arc_f:
                 proved = True
-                lb_new = budget
+                lb_new = delta_exact
             else:
-                lb_new = b_arc
-            if Z_AP + lb_new > lb_cert:
-                lb_cert = Z_AP + lb_new
+                lb_new = b_arc_f
+            lb_cand = _floor_float(Z_lb + lb_new)
+            if lb_cand > lb_cert:
+                lb_cert = lb_cand
                 rung_ok = G_nb
 
         # 这一轮的圈集 (磁盘文件 / RAM 缓冲) 到这里就用完了
@@ -1703,7 +1792,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         if proved:
             break
         if improved_this_round:
-            if budget <= 0.0:
+            if delta_exact <= 0:
                 proved = True
                 break
             continue                               # 沿用当前 k_nb 继续爬
@@ -1718,11 +1807,9 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 指数步长; 撞上限时由上面的回退逻辑细化, 从而在易例上轮数尽量少
         k_nb = min(m_nb, 2 * k_nb)
 
-    if proved:
-        lb_cert = best_cost                       # 认证成功 => 下界收紧到最优值
-    else:
-        # 无论哪一轮留下的部分证书, 永不得超过当前 incumbent
-        lb_cert = min(lb_cert, best_cost)
+    # 认证成功 => 精确最优值的向下取整; 否则任何部分证书也不得超过它.
+    best_lb = _floor_float(best_exact)
+    lb_cert = best_lb if proved else min(lb_cert, best_lb)
     return Result(cost=best_cost, tour=best_tour, Z_AP=Z_AP, budget=budget,
                   n_tree_arcs=len(extra), n_nonbasic_arcs=G_nb,
                   n_cycles=total_cycles, heuristic_cost=heur0,

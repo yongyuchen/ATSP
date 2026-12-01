@@ -10,8 +10,9 @@ Reproduces Table 5 of Section 5.10 of the paper.  For each size it prints
     N_pack                  the packings the assembly visits,
     Pi/sum|C|               visited prefixes over the length of all cycles.
 
-Delta, m, N and N_pack are read from the solver itself (``Result.budget``,
-``Result.last_rung``, ``Result.search_nodes``).  s and the prefix ratio are not
+Delta, m, N and N_pack are read from the solver itself (``Result.budget`` and
+the ``nodes`` field of the certifying rung, i.e. the packings of *that* round,
+not the whole ladder).  s and the prefix ratio are not
 reported by the solver, so they are recomputed here on the same contracted
 graph; the script asserts that the cycle count it obtains that way agrees with
 the number the solver reported, which is what makes the two extra columns
@@ -131,8 +132,13 @@ def measure(n, seed=1):
     heur, _ = or_opt(C, karp_patching(C, phi))
     UB0 = float(tour_cost(C, heur))
     Delta0 = UB0 - Z
+    # A non-basic arc is off the matching *and* off the basis tree: T* is part
+    # of the basis, so counting tree arcs here would inflate m by n-1.
+    extra0, _ = build_basis_tree(rc, phi)
     nonbasic = np.ones((n, n), bool)
     nonbasic[np.arange(n), phi] = False
+    for i, j in extra0:
+        nonbasic[i, j] = False
     m0 = int(((rc <= Delta0) & nonbasic).sum())
 
     r = solve(C, use_local_search=True)
@@ -150,7 +156,8 @@ def measure(n, seed=1):
     return dict(n=n, seed=seed, proved=bool(r.proved), cost=float(r.cost),
                 Z_AP=Z, Delta0=float(Delta0), m0=m0, Delta=float(Delta),
                 m=int(m), N=int(N), N_solver=int(N_solver), s=int(s),
-                N_pack=int(r.search_nodes), prefixes=int(prefixes),
+                N_pack=int(rung.get("nodes", r.search_nodes)),
+                prefixes=int(prefixes),
                 sum_len=int(sum_len), time_sec=float(r.time_sec),
                 cycles_total=int(r.n_cycles))
 

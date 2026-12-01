@@ -13,9 +13,18 @@ C4/C5 是唯一无法靠等式检查、只能用独立真值验证的 —— 它
 (旧版 TOL=1e-7 会放过"UB-LB<=1e-12 提前返回"造成的非最优 proved 与
 "按旧上界门槛抬高 lb_cert"造成的下界超 incumbent —— 审查者 2026-11 指出的
 两类证书错误; 现改为 1e-9 相对容差 + 独立 C5 检查.)
+
+2026-12-01: C4/C5 改成零容差 + 精确算术. 1e-9 容差虽能抓 1e-12 级的旧 bug,
+但抓不到 ulp 级的: 审查者在 3360 例里用精确整数算出 745 个 lb_cert 略高于
+最优 (最大 8.9e-16), 本脚本原先全部漏报. 现在 opt 与 tour 成本都是 Fraction,
+lb_cert 也转成 Fraction 比较. C1-C3 仍用浮点 (它们检查的是浮点势本身).
 """
-import sys, itertools, time
-sys.path.insert(0, "/home/yongyuchen/atsp")
+import itertools
+import os
+import sys
+import time
+from fractions import Fraction
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "solver"))
 import numpy as np
 import quasipoly_atsp as qa
 
@@ -23,14 +32,27 @@ TOL = 1e-9
 
 
 def brute_force_opt(C):
+    """Exact optimum as a Fraction.
+
+    Float sums only rank the tours (they may tie tours whose exact costs
+    differ by an ulp); every tour within 1e-9 relative of the float minimum is
+    then re-costed exactly, so the returned value does not depend on the
+    summation order.
+    """
     n = C.shape[0]
-    best = np.inf
+    rows = []
     for p in itertools.permutations(range(1, n)):
         t = (0,) + p
-        c = sum(C[t[k], t[(k + 1) % n]] for k in range(n))
-        if c < best:
-            best = c
-    return float(best)
+        rows.append((sum(C[t[k], t[(k + 1) % n]] for k in range(n)), t))
+    cmin = min(r[0] for r in rows)
+    band = cmin + 1e-9 * max(1.0, abs(cmin))
+    best = None
+    for c, t in rows:
+        if c <= band:
+            e = qa._tour_cost_exact(C, t)
+            if best is None or e < best:
+                best = e
+    return best
 
 
 def gen(kind, rng, n):
@@ -64,7 +86,6 @@ def check_conditions(C):
     phi = phi.astype(int)
     Z = float(C[np.arange(len(phi)), phi].sum())
     u, v = qa.optimal_duals(C, phi)
-    n = C.shape[0]
     fin = np.isfinite(C)
     rc_full = np.where(fin, C - u[:, None] - v[None, :], np.inf)
     c1 = float(rc_full[fin].min())
@@ -101,31 +122,33 @@ def main():
                 st = stats[kind]
                 st["n"] += 1
                 st["c1"].append(c1); st["c2"].append(c2); st["c3"].append(c3)
-                tol = TOL * max(1.0, abs(opt))
-                # 交叉校验: 报告的 cost 必须等于它自己返回的 tour 的真实费用
-                tc = qa.tour_cost(C, res.tour)
-                if abs(tc - res.cost) > 1e-9 * max(1.0, abs(opt)):
+                # C4/C5 零容差: 全部在 Fraction 上比较. 1e-9 的容差会让
+                # 1e-16 级的"lb_cert 略高于最优"整类漏检 (审查者 2026-12-01
+                # 报告 745/3360 例), 也会让 ulp 级的假 proved 漏检.
+                tc = qa._tour_cost_exact(C, res.tour)
+                if res.cost != float(tc):
                     global_wrong.append(("COST-MISMATCH", kind, n, s,
-                                         res.cost, tc, opt))
+                                         res.cost, float(tc), float(opt)))
                     st["wrong"] += 1
                 if res.proved:
                     st["proved"] += 1
-                    if abs(res.cost - opt) > tol:
+                    if tc != opt:
                         st["wrong"] += 1
-                        global_wrong.append((kind, n, s, res.cost, opt,
-                                             res.proved, c1, c2, c3, tc))
-                # C5: 部分证书下界合法 (不得超真值最优, 也不得超 incumbent)
+                        global_wrong.append((kind, n, s, float(tc),
+                                             float(opt), res.proved,
+                                             c1, c2, c3, float(tc)))
                 if res.lb_cert is not None:
-                    if res.lb_cert > opt + tol:
+                    if Fraction(res.lb_cert) > opt:
                         st["lb_gt_opt"] += 1
                         global_wrong.append(("LB>OPT", kind, n, s,
-                                             res.lb_cert, opt, res.proved))
-                    if res.lb_cert > res.cost + tol:
+                                             res.lb_cert, float(opt),
+                                             res.proved))
+                    if Fraction(res.lb_cert) > tc:
                         st["lb_gt_inc"] += 1
                         global_wrong.append(("LB>INCUMBENT", kind, n, s,
-                                             res.lb_cert, res.cost,
+                                             res.lb_cert, float(tc),
                                              res.proved))
-                st["worse"].append(res.cost - opt)
+                st["worse"].append(float(tc - opt))
     print(f"耗时 {time.time()-t0:.1f}s\n")
     print(f"{'分布':13s} {'实例':>5} {'proved':>7} {'错误':>5} "
           f"{'C1 min rc':>12} {'C2 间隙':>11} {'C3 树弧max':>11} {'超优值':>10} "
