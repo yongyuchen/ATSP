@@ -114,7 +114,7 @@ import shutil
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1199,6 +1199,14 @@ class Result:
     # 阶梯最后一个完整跑完的层用了多少条非基弧 (k), 用于把 lb_cert 换算成
     # "再给多少时间能认证到几比几".
     rung_ok: int = 0
+    # 阶梯最后一轮枚举的规模, 供复现论文 §5.10 表 5 用:
+    # {nonbasic_arcs: 过筛的非基弧数 m, cycles: 本轮枚举出的圈数 N,
+    #  b_arc / b_cyc: 该轮的两个阈值, complete / capped: 是否跑完 / 是否撞上限}
+    last_rung: Optional[dict] = None
+    # 每一轮枚举的同一组数字, 按执行顺序. 表 5 取最后一个 complete 且未撞上限的
+    # 那一轮 (= 出证书的那一轮); 判断"枚举爆炸"则取 cycles 的最大值. 只记这两者
+    # 之一都会在回退 k 的实例上取到被缩小过的轮次而低估规模.
+    rungs: List[dict] = field(default_factory=list)
 
 
 def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
@@ -1302,6 +1310,8 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
 
     total_nodes = 0
     total_cycles = 0
+    last_rung = None
+    rungs: List[dict] = []
     proved = False
     overflow = False
     lb_cert = Z_AP                       # 已完整跑完的层给出的最好下界
@@ -1400,6 +1410,12 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
 
         if view is not None:
             ovf = False                     # 磁盘路径无 per-round 圈数上限
+        # 记录本轮枚举的规模: 论文 §5.10 表 5 的 N / m / Delta 三列直接取自这里,
+        # 免得复现脚本自己重建图 (那样会与求解器真实枚举出的对象集有出入).
+        last_rung = dict(nonbasic_arcs=int(G_nb), cycles=int(n_this),
+                         b_arc=float(b_arc), b_cyc=float(b_cyc),
+                         complete=bool(finished), capped=bool(ovf))
+        rungs.append(last_rung)
         if ovf:
             if view is not None:
                 view.close()
@@ -1712,7 +1728,8 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                   n_cycles=total_cycles, heuristic_cost=heur0,
                   time_sec=time.time() - t_start, overflow=overflow,
                   search_nodes=total_nodes, proved=proved,
-                  lb_cert=lb_cert, rung_ok=rung_ok)
+                  lb_cert=lb_cert, rung_ok=rung_ok, last_rung=last_rung,
+                  rungs=rungs)
 
 
 # ══════════════════════════════════════════════════════════════════
