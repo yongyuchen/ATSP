@@ -1285,20 +1285,74 @@ def _as_binary64(C) -> np.ndarray:
     if arr.dtype.kind == "f" and arr.dtype.itemsize >= 8:
         return np.ascontiguousarray(arr, dtype=float)
     if arr.dtype.kind in "iub":
-        out = arr.astype(float)
-        if not np.array_equal(out, arr):
-            raise ValueError("integer cost exceeds the binary64 integer range")
-        return np.ascontiguousarray(out)
+        # np.array_equal(out, arr) is not enough: numpy converts the integer
+        # back to float for the comparison, so np.int64(2**53 + 1) compares
+        # equal to 2**53.  Test the bound instead and otherwise go elementwise.
+        if arr.size == 0 or (int(arr.min()) >= -(2 ** 53)
+                             and int(arr.max()) <= 2 ** 53):
+            return np.ascontiguousarray(arr.astype(float))
     out = np.empty(arr.shape, dtype=float)
     for idx, x in np.ndenumerate(arr):
-        f = float(x)
-        if f != x:
+        xi = x.item() if hasattr(x, "item") else x
+        f = float(xi)
+        if f != xi:
             raise ValueError(
-                f"cost at {idx} = {x!r} is not exactly representable in "
+                f"cost at {idx} = {xi!r} is not exactly representable in "
                 "binary64; the certificate is issued for binary64 costs, so "
                 "rounding it silently would certify a different matrix")
         out[idx] = f
     return np.ascontiguousarray(out)
+
+
+def _dual_certificate(C: np.ndarray, phi: np.ndarray, u: np.ndarray,
+                      v: np.ndarray) -> Tuple[bool, float, float]:
+    """Can (u, v) issue a certificate, and how far is it from being usable?
+
+    Two properties matter and they are not the same.
+
+    *Feasibility* (u_i + v_j <= C_ij for every arc) makes every reduced cost
+    non-negative, so the arc filter of Lemma 6 can only drop arcs that no better
+    tour uses.
+    *Tightness on the matching* (u_i + v_{phi(i)} = C_{i,phi(i)}) is what makes
+    the total reduced cost of a contracted cycle equal to its exchange value;
+    without it the costs the traversal accumulates are off by the slack of the
+    matching arcs and the certificate identity fails.
+
+    Returns (tight, violation, residual): `violation` bounds max(0, max_ij
+    (u_i + v_j - C_ij)) and `residual` bounds max_i |u_i + v_{phi(i)}
+    - C_{i,phi(i)}|.  Both are decided in float when the margin is wider than
+    the rounding error of the subtraction and exactly otherwise.
+    """
+    n = C.shape[0]
+    fin = np.isfinite(C)
+    scale = float(np.max(np.abs(C[fin]))) if fin.any() else 1.0
+    eps = float(np.finfo(float).eps)
+    band = 16.0 * eps * max(scale, 1e-300)
+
+    resid = Fraction(0)
+    tight = True
+    for i in range(n):                       # n rational comparisons, always
+        d = (Fraction(float(u[i])) + Fraction(float(v[phi[i]]))
+             - Fraction(float(C[i, phi[i]])))
+        if d != 0:
+            tight = False
+        if abs(d) > resid:
+            resid = abs(d)
+
+    D = np.where(fin, C - u[:, None] - v[None, :], np.inf)
+    m = float(D.min()) if D.size else 0.0
+    if m > band:
+        return tight, 0.0, float(resid)
+    if m < -band:
+        return tight, -m + band, float(resid)
+    worst = 0.0                              # ambiguous band: exactly, on the
+    rows, cols = np.nonzero(fin & (D <= m + 3.0 * band))   # few candidates
+    for i, j in zip(rows.tolist(), cols.tolist()):
+        d = (Fraction(float(u[i])) + Fraction(float(v[j]))
+             - Fraction(float(C[i, j])))
+        if d > 0:
+            worst = max(worst, float(d))
+    return tight, (worst + band if worst > 0.0 else 0.0), float(resid)
 
 
 def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
@@ -1334,11 +1388,17 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # 再跑一遍同一个确定性算法 (唯一的一处 O(n^3), 重复它要花掉 1/3 的时间).
     phi, u_h, v_h = hungarian_with_duals(C)
     u, v = optimal_duals(C, phi, hung0=(u_h, v_h), verbose=verbose)
+    # 证书要求对偶**恰好**可行且**在匹配上恰好紧**: 前者让所有既约费用 >= 0,
+    # 后者让收缩图上的圈费用等于交换值. 浮点势在极小量级上可能两者都差一点
+    # (三城例: u=(.5,.5,.5), C[2,1]=0.5-2^-53), 而旧代码把它们 clip 成 0 后
+    # 照旧签证书 —— 外部审查用这种矩阵拿到了 proved=True 的次优巡回.
+    tight_ok, dual_viol, dual_resid = _dual_certificate(C, phi, u, v)
     rc = C - u[:, None] - v[None, :]
     rc = np.where(np.isfinite(C), rc, np.inf)
     rc = np.clip(rc, 0.0, None)
     Z_AP = float(C[np.arange(n), phi].sum())
-    if abs(Z_AP - (u.sum() + v.sum())) > 1e-7 * max(1.0, Z_AP):
+    if abs(Z_AP - (u.sum() + v.sum())) > (1e-7 * max(1.0, Z_AP)
+                                          + 2.0 * n * dual_viol):
         raise RuntimeError("dual objective != primal objective")
     # ---- 精确下界 ----
     # 证书算术只能建立在精确值上: sum(u)+sum(v) 与 sum(C[i, phi(i)]) 在
@@ -1348,8 +1408,15 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # 从而漏掉改进巡回). 由于 cost(T) = sum(u)+sum(v)+sum(rc(T)) >=
     # Z_lb + sum(rc(T)), 取 Z_lb = min(...) 不破坏任何证书恒等式, 只把
     # lb_cert 压低不超过 1 ulp.
+    # 对偶的两种缺陷都能折算成同一个修补: 把每个 v 压低 dual_viol 使其可行,
+    # 再为匹配弧的残差 dual_resid 留出 n 份. 这样 Z_lb 仍是有效下界,
+    # 恒等式变成 cost(H) >= Z_lb + sum(裁剪后的 rc), 枚举与它自洽.
     Z_AP_exact = _frac_sum(C[np.arange(n), phi])
-    Z_lb = min(_frac_sum(u) + _frac_sum(v), Z_AP_exact)
+    dual_sum = _frac_sum(u) + _frac_sum(v)
+    if tight_ok and dual_viol == 0.0 and dual_resid == 0.0:
+        Z_lb = min(dual_sum, Z_AP_exact)
+    else:
+        Z_lb = dual_sum - n * (Fraction(dual_viol) + Fraction(dual_resid))
     # rc 的每项计算误差 <= 2*eps*scale, 判据要留出余量才能保证不漏弧.
     # 1e-9 的绝对项覆盖小实例; 相对项必须随 n 长: 一条路径累加 n 个
     # 各有 ~eps*scale 误差的项, 总误差 <= 2n*eps*scale, 取 8 倍余量.
@@ -1880,15 +1947,23 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
 # ══════════════════════════════════════════════════════════════════
 
 def _brute_force(C: np.ndarray) -> Tuple[float, List[int]]:
+    """Exhaustive search for n <= 4, comparing tours as rationals.
+
+    A float sum cannot separate two tours whose exact costs differ by one ulp of
+    their common magnitude: with costs 0.5 except c[2,1] = 0.5 - 2**-53 the two
+    three-city tours both sum to 1.5 in binary64, and a float comparison then
+    returns whichever permutation comes first while the caller certifies it.
+    """
     n = C.shape[0]
-    best = float("inf")
+    best: Optional[Fraction] = None
     best_t: List[int] = []
     for perm in itertools.permutations(range(1, n)):
         t = (0,) + perm
-        c = sum(C[t[i], t[(i + 1) % n]] for i in range(n))
-        if c < best:
+        c = sum((Fraction(float(C[t[i], t[(i + 1) % n]])) for i in range(n)),
+                Fraction(0))
+        if best is None or c < best:
             best, best_t = c, list(t)
-    return best, best_t
+    return (float(best) if best is not None else float("inf")), best_t
 
 
 def held_karp(C: np.ndarray) -> Tuple[float, List[int]]:

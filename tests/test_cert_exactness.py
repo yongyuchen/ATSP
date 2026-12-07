@@ -189,6 +189,27 @@ def main():
     assert qa.solve(ok).proved, "dyadic input must still be solved"
     print("dyadic input accepted")
 
+    # 7) sub-ulp tours: the three-city matrix in which two tours differ by
+    #    2**-54 at magnitude 1.5, so every float sum ties.  The old n<=4 branch
+    #    compared float sums and certified the more expensive of the two.
+    C3 = np.full((3, 3), 0.5)
+    np.fill_diagonal(C3, np.inf)
+    C3[2, 1] = 0.5 - 2.0 ** -54
+    r = qa.solve(C3)
+    assert r.proved, "3-city sub-ulp instance must still be certified"
+    assert qa._tour_cost_exact(C3, r.tour) == qa._tour_cost_exact(C3, (0, 2, 1)), \
+        "3-city: the cheaper tour (0,2,1) must be the one returned, got %r" % (r.tour,)
+    print("3-city sub-ulp: proved=%s tour=%r cost=%r"
+          % (r.proved, r.tour, r.cost))
+
+    # 8) the integer guard compares exactly: 2**53 + 1 is not representable
+    try:
+        qa._as_binary64(np.array([[0, np.int64(2 ** 53 + 1)], [1, 0]]))
+    except ValueError:
+        print("2**53+1 refused")
+    else:
+        raise AssertionError("np.int64(2**53+1) must not be rounded to 2**53")
+
     print("all certificate-exactness invariants hold")
 
 
