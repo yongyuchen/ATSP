@@ -1734,13 +1734,16 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                     break
             if x != s0 or steps != m:
                 return
-            c = Z_AP
+            # 候选巡回 = phi 换掉 S_list 里的弧. 差值必须在精确算术里累加:
+            # n=32, 弧费约 2^52 时 ulp=32, 每次加 17 都被进位到 32,
+            # 32 次累加得到 1024 而真值是 544; 任何"浮点估计 + 容差"的
+            # 预筛都会在 832 的门槛处把最优巡回整个丢掉 (外部审查的 32 城反例).
+            # swap 只在结构检验通过后发生, 所以这只影响真正是单圈的候选.
+            cand_exact = Z_AP_exact
             for a in S_list:
-                c += C[a, base_phi[psi_arr[a]]] - C[a, base_phi[a]]
-            # `c` 是浮点估计, 只用来筛掉明显不改进的叶子 (放宽一个 rc_tol,
-            # 保证不漏); 真正的接受判定走精确算术. 六城反例里最优巡回与
-            # 当前 UB 的浮点值相同, 严格 `<` 会让它永远进不来.
-            if c <= best_found_cost + rc_tol:
+                cand_exact += (Fraction(float(C[a, base_phi[psi_arr[a]]]))
+                               - Fraction(float(C[a, base_phi[a]])))
+            if cand_exact < best_exact:
                 succ = [base_phi[psi_arr[i]] if psi_arr[i] >= 0 else base_phi[i]
                         for i in range(n)]
                 # Guard against a malformed successor map: a non-Hamiltonian
@@ -1759,13 +1762,13 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                     y = succ[y]
                 if not closed or len(tour) != n:
                     return
-                cand_exact = _tour_cost_exact(C, tour)
-                if cand_exact < best_exact:
-                    best_exact = cand_exact
-                    best_found_cost = c
-                    d = cand_exact - Z_lb
-                    best_rc = (_ceil_float(d) if d > 0 else 0.0) + rc_tol
-                    best_out = tour
+                # 该值就是这条巡回的精确成本 (phi 的紧弧全部相消), 不必再
+                # 用浮点求和重算; succ 的结构检验已保证它是一条合法巡回.
+                best_exact = cand_exact
+                best_found_cost = float(cand_exact)
+                d = cand_exact - Z_lb
+                best_rc = (_ceil_float(d) if d > 0 else 0.0) + rc_tol
+                best_out = tour
 
         # 统一视图的本地绑定: rec() 是热点, 而 RAM 视图的这几个方法只是列表
         # 索引, 所以一次绑定换来"RAM / 磁盘两条路径共用一份搜索代码".

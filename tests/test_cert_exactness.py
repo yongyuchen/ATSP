@@ -210,6 +210,24 @@ def main():
     else:
         raise AssertionError("np.int64(2**53+1) must not be rounded to 2**53")
 
+    # 9) large binary64 base: at 2**52 the spacing is 32, so 17 added 32
+    #    times in float becomes 1024 instead of 544.  The packing search must
+    #    not discard the optimal tour by a float prefilter.
+    nbig, base = 32, 2.0 ** 52
+    CB = np.full((nbig, nbig), base + 4096.0)
+    np.fill_diagonal(CB, np.inf)
+    for i in range(nbig):
+        CB[i, (i + 1) % nbig] = base + 17.0
+    CB[0, 2] = base + 33.0
+    CB[31, 1] = base + 33.0
+    r = qa.solve(CB)
+    expected = Fraction(int(base) * nbig + 544)
+    assert r.proved and qa._tour_cost_exact(CB, r.tour) == expected, \
+        "large-base: proved=%r cost=%r expected %r" % (
+            r.proved, float(qa._tour_cost_exact(CB, r.tour)), float(expected))
+    print("large-base 32-city: proved=%s cost-base*n=%r"
+          % (r.proved, float(qa._tour_cost_exact(CB, r.tour) - int(base) * nbig)))
+
     print("all certificate-exactness invariants hold")
 
 
