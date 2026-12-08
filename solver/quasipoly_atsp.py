@@ -1281,6 +1281,19 @@ def _as_binary64(C) -> np.ndarray:
     问题: 精确层会给出原矩阵的成本, 而巡回是按舍入后的矩阵选出来的 ——
     外部审查正是用这类输入构造出"proved 但非最优". 与其静默舍入, 不如拒绝.
     """
+    # A nested Python sequence is converted by np.asarray before this function
+    # sees it, and numpy already rounds 2**53+1 to 2**53 at that point.  Inspect
+    # the original scalars first when they are still Python objects.
+    if not isinstance(C, np.ndarray):
+        for i, row in enumerate(C):
+            for j, x in enumerate(row):
+                f = float(x)
+                if f != x:
+                    raise ValueError(
+                        f"cost at ({i}, {j}) = {x!r} is not exactly "
+                        "representable in binary64; the certificate is issued "
+                        "for binary64 costs, so rounding it silently would "
+                        "certify a different matrix")
     arr = np.asarray(C)
     if arr.dtype.kind == "f" and arr.dtype.itemsize >= 8:
         return np.ascontiguousarray(arr, dtype=float)

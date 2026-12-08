@@ -209,6 +209,17 @@ def main():
         print("2**53+1 refused")
     else:
         raise AssertionError("np.int64(2**53+1) must not be rounded to 2**53")
+    # A nested Python list is turned into float64 by numpy before the array
+    # guard can see it; check the original scalars as well.
+    inf = float("inf")
+    b = 2 ** 53
+    mixed = [[inf, b + 1, b], [b, inf, b], [b, b, inf]]
+    try:
+        qa._as_binary64(mixed)
+    except ValueError:
+        print("mixed Python list refused")
+    else:
+        raise AssertionError("a Python list with 2**53+1 must not be rounded")
 
     # 9) large binary64 base: at 2**52 the spacing is 32, so 17 added 32
     #    times in float becomes 1024 instead of 544.  The packing search must
