@@ -911,6 +911,15 @@ def _frac_sum(values) -> Fraction:
     return s
 
 
+def _is_valid_tour(C: np.ndarray, tour: Sequence[int]) -> bool:
+    """A tour is usable only if it is a permutation and every arc is finite."""
+    n = C.shape[0]
+    if len(tour) != n or sorted(int(x) for x in tour) != list(range(n)):
+        return False
+    t = [int(x) for x in tour]
+    return all(math.isfinite(float(C[t[k], t[(k + 1) % n]])) for k in range(n))
+
+
 def _tour_cost_exact(C: np.ndarray, tour: Sequence[int]) -> Fraction:
     """Exact cost of a Hamiltonian cycle, as a rational number."""
     n = len(tour)
@@ -1372,13 +1381,19 @@ def _dual_certificate(C: np.ndarray, phi: np.ndarray, u: np.ndarray,
 def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
           search_cap: int = 2_000_000, time_limit: Optional[float] = None,
           max_cycles: int = 12, verbose: bool = False,
-          init_tour: Optional[Sequence[int]] = None) -> Result:
+          init_tour: Optional[Sequence[int]] = None,
+          exact_certify: bool = True) -> Result:
     """精确求解 ATSP (论文 Bell & Frieze 2023 的准多项式算法).
 
     init_tour: 外部初始解 (例如 LKH-3 的巡回), 给定时与自带启发式取更优者.
     它只影响预算 Delta = UB - Z_AP, 不影响任何枚举/剪枝的正确性 —— Delta 变小
     只会让阶梯更短, 不会漏解. 但注意: 外部上界不是本框架产出的, 因此它只
     收紧待证区间, 不产生证书.
+
+    exact_certify: 默认开启. 浮点搜索只用来找巡回; 签证前把候选巡回交给独立
+    整数复核层(exact_basis_replay), 它从原始 binary64 矩阵重建指派对偶、枚举
+    完整预算内的圈并做精确拼装. 复核不通过或触及工作量上限时 proved=False,
+    且下界只取复核确认的有效值. 关掉它只用于对照实验, 不代表论文的证书口径.
     """
     C = _as_binary64(C)
     n = C.shape[0]
@@ -1387,11 +1402,15 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
 
     if n <= 4:                                        # 兜底: 暴力
         _, best_t = _brute_force(C)
-        # Even on this fallback the certificate fields must be well-formed:
-        # Z_AP is the assignment lower bound and, since brute force here is
-        # exhaustive, the optimum itself is a valid (tight) lower bound.
         phi0, _, _ = hungarian_with_duals(C)
         z_ap = float(C[np.arange(n), phi0].sum())
+        # A sparse graph can have no Hamiltonian cycle at all.  The brute-force
+        # fallback then returns an empty tour; certifying it as cost zero would
+        # be a false proof.  Report the assignment bound and leave it unproved.
+        if not _is_valid_tour(C, best_t):
+            return Result(float("inf"), list(best_t), z_ap, 0.0, 0, 0, 0,
+                          float("inf"), time.time() - t_start, proved=False,
+                          lb_cert=_floor_float(Fraction(0)), rung_ok=0)
         best_c = float(_tour_cost_exact(C, best_t))
         return Result(best_c, best_t, z_ap, best_c - z_ap, 0, 0, 0, best_c,
                       time.time() - t_start, proved=True,
@@ -1450,30 +1469,39 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # 局部搜索的接受判定必须走精确费用: 8192 + k*2^-39 一类矩阵上,
     # Or-opt 前后浮点和可能报 52 -> 48, 而精确费用其实是 51 -> 52;
     # 按浮点比较会把唯一最优巡回换掉 (审查者的五城/六城反例).
+    # Sparse inputs: karp_patching / Or-opt may splice a forbidden (infinite)
+    # arc into an otherwise valid permutation.  Such a candidate is not a tour;
+    # feeding it to _tour_cost_exact raised OverflowError.  Only a Hamiltonian
+    # cycle on finite arcs may become the incumbent.
     heur = karp_patching(C, phi)
-    best_exact = _tour_cost_exact(C, heur)
-    if use_local_search:
+    has_ub = _is_valid_tour(C, heur)
+    best_exact = _tour_cost_exact(C, heur) if has_ub else None
+    if use_local_search and has_ub:
         cand, _ = or_opt(C, heur, deadline=deadline)
-        cand_exact = _tour_cost_exact(C, cand)
-        if cand_exact < best_exact:
-            heur, best_exact = cand, cand_exact
-    best_cost = float(best_exact)
-    best_tour = list(heur)
-    heur0 = best_cost
+        if _is_valid_tour(C, cand):
+            cand_exact = _tour_cost_exact(C, cand)
+            if cand_exact < best_exact:
+                heur, best_exact = cand, cand_exact
     init_cost = None
     if init_tour is not None:
         it = [int(x) for x in init_tour]
-        if sorted(it) != list(range(n)) or not all(
-                math.isfinite(C[it[k], it[(k + 1) % n]]) for k in range(n)):
+        if not _is_valid_tour(C, it):
             raise ValueError("init_tour must be a Hamiltonian cycle visiting "
                              "every city exactly once using finite arcs")
         init_tour = it
         init_cost = float(tour_cost(C, init_tour))
         init_exact = _tour_cost_exact(C, init_tour)
-        if init_exact < best_exact:
-            best_exact = init_exact
-            best_cost = float(init_exact)
-            best_tour = list(init_tour)
+        if best_exact is None or init_exact < best_exact:
+            heur, best_exact, has_ub = init_tour, init_exact, True
+    if not has_ub:
+        # No feasible tour was produced by the heuristics.  There is nothing to
+        # certify against; refuse rather than crash or certify an empty walk.
+        return Result(float("inf"), [], Z_AP, 0.0, len(extra), 0, 0,
+                      float("inf"), time.time() - t_start, proved=False,
+                      lb_cert=_floor_float(Z_lb), rung_ok=0)
+    best_cost = float(best_exact)
+    best_tour = list(heur)
+    heur0 = best_cost
     delta_exact = best_exact - Z_lb
     # 预算向上取整, 保证 b >= 真实 Delta: 向下舍入会让枚举少放一条弧.
     budget = _ceil_float(delta_exact) if delta_exact > 0 else 0.0
@@ -1959,6 +1987,46 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # 认证成功 => 精确最优值的向下取整; 否则任何部分证书也不得超过它.
     best_lb = _floor_float(best_exact)
     lb_cert = best_lb if proved else min(lb_cert, best_lb)
+
+    # ---- 步骤 7: 独立整数复核 (签证书的唯一依据) ----
+    # 浮点搜索负责找巡回和收紧上界; 是否签发 proved 由这一层决定。它复用
+    # 论文同一套 BF 证书逻辑(指派对偶 -> 收缩图圈枚举 -> 顶点不交拼装),
+    # 但全程在原始 binary64 费用导出的整数刻度上运算, 因此不受长路径浮点
+    # 累加误差影响 (512 城反例: 浮点累加高估 8192 tick, 把最优交换剪掉了).
+    # 复核未证明或触及工作量上限 -> 不签证, 下界取复核确认的有效值。
+    if exact_certify and proved and _is_valid_tour(C, best_tour):
+        # Load the verifier relative to this file, not the caller's sys.path:
+        # a harness importing the solver by file path need not have solver/
+        # on the path.  A missing verifier is a configuration error and must
+        # not be silently reported as an unproved instance.
+        _here = os.path.dirname(os.path.abspath(__file__))
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from exact_basis_replay import certify_result as _certify
+        class _Candidate:  pass
+        _cand = _Candidate()
+        _cand.tour = best_tour
+        try:
+            proof = _certify(sys.modules[__name__], C, _cand)
+        except (ValueError, RuntimeError, OverflowError, ArithmeticError):
+            # 复核层的数值失败 => 退回未证明, 绝不在无证书时声称最优.
+            proved = False
+        else:
+            if proof.proved:
+                if proof.cost_exact == best_exact:
+                    proved = True
+                    lb_cert = min(proof.lb_cert, best_lb)
+                else:
+                    # 复核找到更优巡回: 采用它, 仍可签证 (复核自身已证明).
+                    best_tour = list(proof.tour)
+                    best_exact = proof.cost_exact
+                    best_cost = float(best_exact)
+                    proved = True
+                    lb_cert = min(proof.lb_cert, _floor_float(best_exact))
+            else:
+                # 复核未能完成完整预算内的搜索 => 不能声称最优。
+                proved = False
+                lb_cert = min(lb_cert, proof.lb_cert, best_lb)
     return Result(cost=best_cost, tour=best_tour, Z_AP=Z_AP, budget=budget,
                   n_tree_arcs=len(extra), n_nonbasic_arcs=G_nb,
                   n_cycles=total_cycles, heuristic_cost=heur0,
