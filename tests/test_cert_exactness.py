@@ -239,6 +239,33 @@ def main():
     print("large-base 32-city: proved=%s cost-base*n=%r"
           % (r.proved, float(qa._tour_cost_exact(CB, r.tour) - int(base) * nbig)))
 
+    # 10) Or-opt acceptance must use exact costs.  At 8192 + k*2^-39 the
+    #     float sums report an improvement 52 -> 48 where the exact costs go
+    #     51 -> 52; the old code swapped in the worse tour.
+    k5 = np.array([[0, 13, 14, 7, 10], [20, 0, 11, 5, 6], [18, 13, 0, 6, 8],
+                   [17, 10, 12, 0, 5], [16, 11, 11, 7, 0]], dtype=np.int64)
+    C5 = np.ldexp((2 ** 52 + k5).astype(float), -39)
+    np.fill_diagonal(C5, np.inf)
+    r = qa.solve(C5)
+    assert r.proved and r.tour == [0, 1, 2, 3, 4], \
+        "8192-scale: expected the exact optimum (0,1,2,3,4), got %r" % (r.tour,)
+    print("8192-scale five-city: proved=%s tour=%r" % (r.proved, r.tour))
+
+    # 11) interface edges: a repeated-city warm start is refused, and a sparse
+    #     but feasible matrix is solved instead of raising OverflowError.
+    try:
+        qa.solve(np.ones((6, 6)), init_tour=[0, 1, 0, 1, 0, 1])
+    except ValueError:
+        print("invalid warm start refused")
+    else:
+        raise AssertionError("a non-Hamiltonian init_tour must be refused")
+    sparse = np.full((3, 3), np.inf)
+    sparse[[0, 1, 2], [1, 2, 0]] = 1.0
+    r = qa.solve(sparse)
+    assert r.proved and r.cost == 3.0 and sorted(r.tour) == [0, 1, 2], \
+        "sparse feasible instance: %r" % (r,)
+    print("sparse 3-city: proved=%s cost=%r" % (r.proved, r.cost))
+
     print("all certificate-exactness invariants hold")
 
 

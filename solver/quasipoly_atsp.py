@@ -1287,10 +1287,11 @@ def _as_binary64(C) -> np.ndarray:
     if not isinstance(C, np.ndarray):
         for i, row in enumerate(C):
             for j, x in enumerate(row):
-                f = float(x)
-                if f != x:
+                xi = x.item() if hasattr(x, "item") else x
+                f = float(xi)
+                if f != xi:
                     raise ValueError(
-                        f"cost at ({i}, {j}) = {x!r} is not exactly "
+                        f"cost at ({i}, {j}) = {xi!r} is not exactly "
                         "representable in binary64; the certificate is issued "
                         "for binary64 costs, so rounding it silently would "
                         "certify a different matrix")
@@ -1446,18 +1447,27 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
               f"= {tree_max_rc:.3e}")
 
     # ---- 步骤 6a: 启发式上界 -> 剪枝预算 Delta ----
+    # 局部搜索的接受判定必须走精确费用: 8192 + k*2^-39 一类矩阵上,
+    # Or-opt 前后浮点和可能报 52 -> 48, 而精确费用其实是 51 -> 52;
+    # 按浮点比较会把唯一最优巡回换掉 (审查者的五城/六城反例).
     heur = karp_patching(C, phi)
-    hcost = tour_cost(C, heur)
+    best_exact = _tour_cost_exact(C, heur)
     if use_local_search:
-        cand, ccost = or_opt(C, heur, deadline=deadline)
-        if ccost < hcost:
-            heur, hcost = cand, ccost
-    best_exact = _tour_cost_exact(C, heur)      # 精确的 UB
+        cand, _ = or_opt(C, heur, deadline=deadline)
+        cand_exact = _tour_cost_exact(C, cand)
+        if cand_exact < best_exact:
+            heur, best_exact = cand, cand_exact
     best_cost = float(best_exact)
     best_tour = list(heur)
     heur0 = best_cost
     init_cost = None
     if init_tour is not None:
+        it = [int(x) for x in init_tour]
+        if sorted(it) != list(range(n)) or not all(
+                math.isfinite(C[it[k], it[(k + 1) % n]]) for k in range(n)):
+            raise ValueError("init_tour must be a Hamiltonian cycle visiting "
+                             "every city exactly once using finite arcs")
+        init_tour = it
         init_cost = float(tour_cost(C, init_tour))
         init_exact = _tour_cost_exact(C, init_tour)
         if init_exact < best_exact:
@@ -1468,7 +1478,7 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     # 预算向上取整, 保证 b >= 真实 Delta: 向下舍入会让枚举少放一条弧.
     budget = _ceil_float(delta_exact) if delta_exact > 0 else 0.0
     if verbose:
-        print(f"[init] n={n}  Z_AP={Z_AP:.6f}  UB(heur)={hcost:.6f}"
+        print(f"[init] n={n}  Z_AP={Z_AP:.6f}  UB(heur)={heur0:.6f}"
               + (f"  UB(init)={init_cost:.6f}" if init_cost is not None else "")
               + f"  Delta={budget:.4e}")
     if delta_exact <= 0:
@@ -1975,8 +1985,10 @@ def _brute_force(C: np.ndarray) -> Tuple[float, List[int]]:
     best_t: List[int] = []
     for perm in itertools.permutations(range(1, n)):
         t = (0,) + perm
-        c = sum((Fraction(float(C[t[i], t[(i + 1) % n]])) for i in range(n)),
-                Fraction(0))
+        arcs = [C[t[i], t[(i + 1) % n]] for i in range(n)]
+        if not all(math.isfinite(float(v)) for v in arcs):
+            continue
+        c = sum((Fraction(float(v)) for v in arcs), Fraction(0))
         if best is None or c < best:
             best, best_t = c, list(t)
     return (float(best) if best is not None else float("inf")), best_t

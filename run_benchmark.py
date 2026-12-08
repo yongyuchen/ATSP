@@ -54,17 +54,44 @@ ATSPLIB_NAMES = None      # filled from instances/ at first use
 
 
 def random_inst(n, seed):
-    """U[0,1] i.i.d. costs, +inf diagonal. Same generator as the paper.
+    """Matrices behind data/expected_random.json: default_rng(7919*seed + n).
 
-    The paper's scaling set (Section 6, ``cmp/fit_runtime.py``) uses
-    ``default_rng(1000*n + seed)``; keep that exact convention so the
-    ``random`` group regenerates the matrices behind the published numbers
-    (checked: n=20 seed 1 has Z_AP = 1.4968481881664226).
+    All 23 stored assignment objectives match this convention (tolerance
+    1e-10); none match the scaling family below.  This is the generator used
+    by the four-engine comparison in the paper.
+    """
+    g = np.random.default_rng(7919 * seed + n)
+    D = g.random((n, n))
+    np.fill_diagonal(D, np.inf)
+    return D
+
+
+def scaling_inst(n, seed):
+    """Table 5 / scaling family: default_rng(1000*n + seed).
+
+    Kept separate from the four-engine set on purpose: n=20 seed 1 gives
+    Z_AP = 1.4968481881664226 here and 1.5371741126471905 there.
     """
     g = np.random.default_rng(1000 * n + seed)
     D = g.random((n, n))
     np.fill_diagonal(D, np.inf)
     return D
+
+
+def check_expected_random(table, tol=1e-10):
+    """Refuse to use stored results whose Z_AP does not match their matrix."""
+    bad = []
+    for (n, seed), e in table.items():
+        if not fin(e.get("Z_AP")):
+            continue
+        C = random_inst(n, seed)
+        ii, jj = linear_sum_assignment(C)
+        z = float(C[ii, jj].sum())
+        if abs(z - float(e["Z_AP"])) > tol:
+            bad.append((n, seed, z, float(e["Z_AP"])))
+    if bad:
+        raise ValueError("expected_random.json does not match the four-engine "
+                         "generator (first mismatch: %r)" % (bad[0],))
 
 
 def expand(plan):
@@ -393,6 +420,7 @@ def main():
     if args.group in ("random", "all"):
         expected = {(e["n"], e["seed"]): e for e in
                     load_json(os.path.join(DATA, "expected_random.json"), [])}
+        check_expected_random(expected)
         for n, seed in expand(PLAN_SMALL) + expand(PLAN_LARGE):
             jobs.append(("r%d_%d" % (n, seed), n, seed, expected))
     if args.group in ("atsplib", "all"):
