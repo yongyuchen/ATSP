@@ -69,7 +69,7 @@ def _one_tour(succ):
     raise ArithmeticError("successor map is not a permutation")
 
 
-def replay_basis(C, tour, phi, extra, *, max_distance_searches=50_000,
+def replay_basis(C, tour, phi, extra, *, max_distance_searches=200_000,
                  max_packing_checks=2_000_000) -> Replay:
     best, best_w, rows, den, _ = _prepare_instance(C, tour)
     n = len(rows)

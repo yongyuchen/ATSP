@@ -911,6 +911,25 @@ def _frac_sum(values) -> Fraction:
     return s
 
 
+def _safe_lb(C: np.ndarray) -> Fraction:
+    """Independently valid lower bound using exact arithmetic only.
+
+    A Hamiltonian tour uses exactly one finite outgoing arc of every row, so the
+    sum over rows of the least finite off-diagonal entry is a valid lower bound
+    for nonnegative costs.  No float search state is involved.  If some row has
+    no finite arc, the instance has no tour and zero is still valid.
+    """
+    n = C.shape[0]
+    total = Fraction(0)
+    for i in range(n):
+        vals = [Fraction(float(C[i, j])) for j in range(n)
+                if j != i and math.isfinite(float(C[i, j]))]
+        if not vals:
+            return Fraction(0)
+        total += min(vals)
+    return total
+
+
 def _is_valid_tour(C: np.ndarray, tour: Sequence[int]) -> bool:
     """A tour is usable only if it is a permutation and every arc is finite."""
     n = C.shape[0]
@@ -1278,6 +1297,11 @@ class Result:
     # 那一轮 (= 出证书的那一轮); 判断"枚举爆炸"则取 cycles 的最大值. 只记这两者
     # 之一都会在回退 k 的实例上取到被缩小过的轮次而低估规模.
     rungs: List[dict] = field(default_factory=list)
+    # 签证来源与复核停机原因: 只有独立精确检查(integer replay / 根等式 /
+    # 小图精确穷举)可以填 proved=True. 只找解、复核异常或撞上限时, proved=False
+    # 且 lb_certificate 必须是独立验证过的下界.
+    certificate_source: Optional[str] = None
+    verifier_stop_reason: Optional[str] = None
 
 
 def _as_binary64(C) -> np.ndarray:
@@ -1378,6 +1402,39 @@ def _dual_certificate(C: np.ndarray, phi: np.ndarray, u: np.ndarray,
     return tight, (worst + band if worst > 0.0 else 0.0), float(resid)
 
 
+def _find_feasible_tour(C: np.ndarray) -> Optional[List[int]]:
+    """Find any Hamiltonian cycle on finite arcs (DFS, fixed start at 0).
+
+    Used only as a fallback when the floating-point dual/LP construction fails
+    on a feasible sparse instance.  A work cap keeps it from hanging on a
+    graph with no tour.
+    """
+    n = C.shape[0]
+    path = [0]
+    seen = [False] * n
+    seen[0] = True
+    work = [0]
+    cap = 200_000
+
+    def dfs(v: int) -> bool:
+        work[0] += 1
+        if work[0] > cap:
+            return False
+        if len(path) == n:
+            return math.isfinite(float(C[v, 0]))
+        for w in range(n):
+            if not seen[w] and math.isfinite(float(C[v, w])):
+                seen[w] = True
+                path.append(w)
+                if dfs(w):
+                    return True
+                path.pop()
+                seen[w] = False
+        return False
+
+    return list(path) if dfs(0) else None
+
+
 def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
           search_cap: int = 2_000_000, time_limit: Optional[float] = None,
           max_cycles: int = 12, verbose: bool = False,
@@ -1410,17 +1467,45 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         if not _is_valid_tour(C, best_t):
             return Result(float("inf"), list(best_t), z_ap, 0.0, 0, 0, 0,
                           float("inf"), time.time() - t_start, proved=False,
-                          lb_cert=_floor_float(Fraction(0)), rung_ok=0)
+                          lb_cert=_floor_float(_safe_lb(C)), rung_ok=0,
+                          certificate_source="none", verifier_stop_reason="no tour")
         best_c = float(_tour_cost_exact(C, best_t))
         return Result(best_c, best_t, z_ap, best_c - z_ap, 0, 0, 0, best_c,
                       time.time() - t_start, proved=True,
-                      lb_cert=_floor_float(_tour_cost_exact(C, best_t)), rung_ok=0)
+                      lb_cert=_floor_float(_tour_cost_exact(C, best_t)), rung_ok=0,
+                      certificate_source="exact_brute_force")
 
     # ---- 步骤 1,2: AP + 对偶 + 最优基树 ----
     # 只跑一次 Hungarian: 势 (u_h, v_h) 直接交给 optimal_duals, 否则它内部会
     # 再跑一遍同一个确定性算法 (唯一的一处 O(n^3), 重复它要花掉 1/3 的时间).
     phi, u_h, v_h = hungarian_with_duals(C)
-    u, v = optimal_duals(C, phi, hung0=(u_h, v_h), verbose=verbose)
+    try:
+        u, v = optimal_duals(C, phi, hung0=(u_h, v_h), verbose=verbose)
+    except RuntimeError as lp_error:
+        # 浮点对偶/LP 构造失败(例如稀疏大费用图 HiGHS 报 unbounded)并不意味着
+        # TSP 不可行. 若有可行巡回, 直接用独立精确复核器证明, 它不依赖基树.
+        _here = os.path.dirname(os.path.abspath(__file__))
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from exact_certificate import certify as _exact_certify
+        fb_tour = None
+        if init_tour is not None and _is_valid_tour(C, init_tour):
+            fb_tour = [int(x) for x in init_tour]
+        else:
+            fb_tour = _find_feasible_tour(C)
+        if fb_tour is not None:
+            proof = _exact_certify(C, fb_tour)
+            if proof.proved:
+                fb_exact = proof.cost_exact
+                return Result(float(fb_exact), list(proof.tour), float(C[np.arange(len(C)), phi].sum()), 0.0,
+                              0, 0, 0, float(fb_exact), time.time() - t_start,
+                              proved=True, lb_cert=proof.lb_cert, rung_ok=0,
+                              certificate_source="exact_fallback")
+        return Result(float("inf"), [], float(C[np.arange(len(C)), phi].sum()), 0.0, 0, 0, 0, float("inf"),
+                      time.time() - t_start, proved=False,
+                      lb_cert=_floor_float(_safe_lb(C)), rung_ok=0,
+                      certificate_source="none",
+                      verifier_stop_reason="dual/LP failed: %s" % lp_error)
     # 证书要求对偶**恰好**可行且**在匹配上恰好紧**: 前者让所有既约费用 >= 0,
     # 后者让收缩图上的圈费用等于交换值. 浮点势在极小量级上可能两者都差一点
     # (三城例: u=(.5,.5,.5), C[2,1]=0.5-2^-53), 而旧代码把它们 clip 成 0 后
@@ -1498,7 +1583,8 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # certify against; refuse rather than crash or certify an empty walk.
         return Result(float("inf"), [], Z_AP, 0.0, len(extra), 0, 0,
                       float("inf"), time.time() - t_start, proved=False,
-                      lb_cert=_floor_float(Z_lb), rung_ok=0)
+                      lb_cert=_floor_float(_safe_lb(C)), rung_ok=0,
+                      certificate_source="none", verifier_stop_reason="no tour")
     best_cost = float(best_exact)
     best_tour = list(heur)
     heur0 = best_cost
@@ -1516,7 +1602,8 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         # 3+60u 与 3+56u 的浮点值相同, 同样假 proved.
         return Result(best_cost, best_tour, Z_AP, budget, len(extra), 0, 0,
                       heur0, time.time() - t_start, proved=True,
-                      lb_cert=_floor_float(best_exact), rung_ok=0)
+                      lb_cert=_floor_float(best_exact), rung_ok=0,
+                      certificate_source="exact_root_equality")
 
     sys.setrecursionlimit(max(10000, 20 * n + 1000))
 
@@ -1540,7 +1627,8 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     if m_nb == 0:                                     # 无非基弧可用 => UB 已最优
         return Result(best_cost, best_tour, Z_AP, budget, len(extra), 0, 0,
                       heur0, time.time() - t_start, proved=True,
-                      lb_cert=_floor_float(best_exact), rung_ok=0)
+                      lb_cert=_floor_float(best_exact), rung_ok=0,
+                      certificate_source="exact_root_equality")
 
     total_nodes = 0
     total_cycles = 0
@@ -1988,13 +2076,19 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
     best_lb = _floor_float(best_exact)
     lb_cert = best_lb if proved else min(lb_cert, best_lb)
 
-    # ---- 步骤 7: 独立整数复核 (签证书的唯一依据) ----
-    # 浮点搜索负责找巡回和收紧上界; 是否签发 proved 由这一层决定。它复用
-    # 论文同一套 BF 证书逻辑(指派对偶 -> 收缩图圈枚举 -> 顶点不交拼装),
-    # 但全程在原始 binary64 费用导出的整数刻度上运算, 因此不受长路径浮点
-    # 累加误差影响 (512 城反例: 浮点累加高估 8192 tick, 把最优交换剪掉了).
-    # 复核未证明或触及工作量上限 -> 不签证, 下界取复核确认的有效值。
-    if exact_certify and proved and _is_valid_tour(C, best_tour):
+    # ---- 步骤 7: 统一签证出口 ----
+    # 浮点 ladder 只找巡回和收紧预算, 它算出的 lb_cert / proved 在这里一律作废。
+    # 只有独立精确检查(整数 replay / 根等式 / 小图穷举)能签发 proved=True;
+    # 其余情况 proved=False, 下界必须是独立验证过的值(复核下界或行最小和).
+    cert_source = None
+    stop_reason = None
+    if not exact_certify:
+        # 只找解模式: 不签证, 也不发布未经复核的浮点阶梯下界.
+        proved = False
+        lb_cert = _floor_float(_safe_lb(C))
+        cert_source = "search_only"
+        stop_reason = "verification disabled"
+    elif proved and _is_valid_tour(C, best_tour):
         # Load the verifier relative to this file, not the caller's sys.path:
         # a harness importing the solver by file path need not have solver/
         # on the path.  A missing verifier is a configuration error and must
@@ -2008,9 +2102,12 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
         _cand.tour = best_tour
         try:
             proof = _certify(sys.modules[__name__], C, _cand)
-        except (ValueError, RuntimeError, OverflowError, ArithmeticError):
-            # 复核层的数值失败 => 退回未证明, 绝不在无证书时声称最优.
+        except (ValueError, RuntimeError, OverflowError, ArithmeticError) as exc:
+            # 复核异常: 撤回浮点下界, 只报独立可证的行最小和.
             proved = False
+            lb_cert = _floor_float(_safe_lb(C))
+            cert_source = "none"
+            stop_reason = "verifier exception: %s" % type(exc).__name__
         else:
             if proof.proved:
                 if proof.cost_exact == best_exact:
@@ -2023,17 +2120,29 @@ def solve(C, use_local_search: bool = True, cycle_cap: int = 200_000,
                     best_cost = float(best_exact)
                     proved = True
                     lb_cert = min(proof.lb_cert, _floor_float(best_exact))
+                cert_source = "integer_replay"
             else:
-                # 复核未能完成完整预算内的搜索 => 不能声称最优。
+                # 复核未完成完整预算内的搜索 => 不能声称最优. 下界取复核
+                # 确认的有效下界与行最小和的较大者, 都不依赖浮点累加.
                 proved = False
-                lb_cert = min(lb_cert, proof.lb_cert, best_lb)
+                lb_cert = _floor_float(max(Fraction(proof.lb_cert), _safe_lb(C)))
+                lb_cert = min(lb_cert, best_lb)
+                cert_source = "none"
+                stop_reason = proof.reason
+    else:
+        # 浮点层拒证或巡回非法: 同样不发布浮点下界.
+        proved = False
+        lb_cert = _floor_float(_safe_lb(C))
+        cert_source = "none"
+        stop_reason = stop_reason or "search incomplete or no valid tour"
     return Result(cost=best_cost, tour=best_tour, Z_AP=Z_AP, budget=budget,
                   n_tree_arcs=len(extra), n_nonbasic_arcs=G_nb,
                   n_cycles=total_cycles, heuristic_cost=heur0,
                   time_sec=time.time() - t_start, overflow=overflow,
                   search_nodes=total_nodes, proved=proved,
                   lb_cert=lb_cert, rung_ok=rung_ok, last_rung=last_rung,
-                  rungs=rungs)
+                  rungs=rungs, certificate_source=cert_source,
+                  verifier_stop_reason=stop_reason)
 
 
 # ══════════════════════════════════════════════════════════════════

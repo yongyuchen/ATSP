@@ -72,6 +72,25 @@ def main():
     assert rs.proved and rs.cost == 9.0 and cost(Cs, rs.tour) == 9
     print("sparse 6-city warm start: proved, cost 9")
 
+    # 8th review: the certificate exit is unified.  Search-only mode must
+    # not sign, and its bound must be an independently valid one.
+    for shift in (0, 52):
+        C = ladder(shift)
+        r = qa.solve(C, exact_certify=False)
+        assert not r.proved and r.certificate_source == "search_only"
+        assert Fraction(r.lb_cert) <= cost(C, r.tour)
+    print("search-only mode: no proof, safe bound")
+
+    # A sparse ring with cost 2**67 makes the float LP report unbounded; the
+    # exact fallback must still certify the unique tour.
+    n = 5
+    Cr = np.full((n, n), np.inf)
+    ids = np.arange(n)
+    Cr[ids, (ids + 1) % n] = 2.0 ** 67
+    rr = qa.solve(Cr)
+    assert rr.proved and cost(Cr, rr.tour) == Fraction(5 * 2 ** 67)
+    print("sparse 2**67 ring: exact fallback proved")
+
     print("all exact-verifier invariants hold")
 
 
